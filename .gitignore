@@ -34,3 +34,7 @@ Thumbs.db
 tchoutchou_api/deploy/api_env.bat
 tchoutchou_api/deploy/tunnel_url.txt
 tchoutchou_api/deploy/tunnel.log
+
+# R2 archive credentials + temp export folder (see tchoutchou_ingest/ARCHIVE_R2.md)
+tchoutchou_ingest/r2.env
+tchoutchou_ingest/archive_tmp/

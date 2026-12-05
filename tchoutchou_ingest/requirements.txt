@@ -1,2 +1,6 @@
 requests>=2.31
 gtfs-realtime-bindings>=1.0.0
+# R2 archive (archive_to_r2.py / query_archive.py), added 2026-10-16
+pyarrow>=14
+boto3>=1.28
+duckdb>=1.1

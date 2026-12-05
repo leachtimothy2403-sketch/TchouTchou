@@ -19,6 +19,10 @@ Usage:
     python purge_platform.py --db tchoutchou.db --dry-run
     python purge_platform.py --db tchoutchou.db --retention-days 14
     python purge_platform.py --db tchoutchou.db --retention-days 14 --vacuum
+    python purge_platform.py --db tchoutchou.db --retention-days 7 --require-archived
+
+--require-archived (2026-10-16): never delete a calendar_date that archive_to_r2.py
+hasn't uploaded and verified yet (see archive_gate.py).
 """
 
 import argparse
@@ -39,13 +43,22 @@ def main():
     ap.add_argument("--vacuum", action="store_true",
                      help="Reclaim disk space after deleting (needs ~2x db size free -- "
                           "do NOT use this on a near-full disk, see README/HANDOFF)")
+    ap.add_argument("--require-archived", action="store_true",
+                     help="only delete calendar_dates already archived to R2 (archive_to_r2.py)")
     args = ap.parse_args()
 
     conn = sqlite3.connect(args.db)
     cur = conn.cursor()
 
     cutoff_date = (datetime.now(timezone.utc).date() - timedelta(days=args.retention_days)).strftime("%Y%m%d")
-    print(f"Retention: {args.retention_days} days -- cutoff_date={cutoff_date}\n")
+    print(f"Retention: {args.retention_days} days -- cutoff_date={cutoff_date}")
+    if args.require_archived:
+        import archive_gate
+        limit = archive_gate.platform_date_limit(conn)
+        if limit < cutoff_date:
+            print(f"--require-archived: days from {limit} on aren't archived yet -- cutoff lowered to {limit}")
+            cutoff_date = limit
+    print()
 
     # --- safety check: anything old but NOT yet aggregated? ---
     cur.execute(

@@ -20,10 +20,16 @@ stays small even on a nearly-full disk. Safe to run while ingest.py is running.
 Usage:
     python strip_raw_blobs.py --db tchoutchou.db --dry-run          # just measure
     python strip_raw_blobs.py --db tchoutchou.db --keep-hours 24
+    python strip_raw_blobs.py --db tchoutchou.db --keep-hours 6 --require-archived
+
+--require-archived (2026-10-16): only strip blobs from days archive_to_r2.py has already
+uploaded and verified (see archive_gate.py) -- the blobs ARE the raw data, so they must
+reach R2 before they're dropped here.
 """
 
 import argparse
 import sqlite3
+import sys
 import time
 from datetime import datetime, timedelta, timezone
 
@@ -38,6 +44,8 @@ def main():
     ap.add_argument("--keep-hours", type=float, default=24)
     ap.add_argument("--batch", type=int, default=200, help="snapshots cleared per commit")
     ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--require-archived", action="store_true",
+                    help="only strip blobs from days already archived to R2 (archive_to_r2.py)")
     args = ap.parse_args()
 
     conn = sqlite3.connect(args.db, timeout=60)
@@ -45,18 +53,24 @@ def main():
     cur = conn.cursor()
 
     cutoff = (datetime.now(timezone.utc) - timedelta(hours=args.keep_hours)).isoformat()
+    snap_limit = sys.maxsize
+    if args.require_archived:
+        import archive_gate
+        snap_limit = archive_gate.raw_snapshot_id_limit(conn)
     page_size = cur.execute("PRAGMA page_size").fetchone()[0]
     page_count = cur.execute("PRAGMA page_count").fetchone()[0]
     free_before = cur.execute("PRAGMA freelist_count").fetchone()[0]
 
     print(f"db: {gb(page_count * page_size)} total, {gb(free_before * page_size)} already free inside the file")
-    print(f"keeping blobs newer than {cutoff}\n")
+    print(f"keeping blobs newer than {cutoff}"
+          + (f", and every blob with snapshot id >= {snap_limit} (not archived yet)" if args.require_archived else "")
+          + "\n")
     print(f"{'feed':<18}{'blobs':>9}{'blob size':>12}{'eligible':>12}")
     total = eligible_total = 0
     for feed, n, size, elig in cur.execute(
         "SELECT feed_name, COUNT(raw_gzip), SUM(length(raw_gzip)), "
-        "       SUM(CASE WHEN fetched_at_utc < ? THEN length(raw_gzip) END) "
-        "FROM snapshots GROUP BY feed_name", (cutoff,)
+        "       SUM(CASE WHEN fetched_at_utc < ? AND id < ? THEN length(raw_gzip) END) "
+        "FROM snapshots GROUP BY feed_name", (cutoff, snap_limit)
     ).fetchall():
         total += size or 0
         eligible_total += elig or 0
@@ -68,8 +82,8 @@ def main():
         return
 
     ids = [r[0] for r in cur.execute(
-        "SELECT id FROM snapshots WHERE raw_gzip IS NOT NULL AND fetched_at_utc < ? ORDER BY id",
-        (cutoff,),
+        "SELECT id FROM snapshots WHERE raw_gzip IS NOT NULL AND fetched_at_utc < ? AND id < ? ORDER BY id",
+        (cutoff, snap_limit),
     ).fetchall()]
     print(f"\nClearing {len(ids)} blobs in batches of {args.batch}...")
     t0 = time.time()

@@ -24,10 +24,16 @@ Usage:
     python purge_raw.py --db tchoutchou.db --dry-run           # preview only, deletes nothing
     python purge_raw.py --db tchoutchou.db --retention-days 60
     python purge_raw.py --db tchoutchou.db --vacuum            # also reclaim disk space (slower)
+    python purge_raw.py --db tchoutchou.db --retention-days 2 --require-archived
+
+--require-archived (2026-10-16): additionally refuse to delete anything from a UTC day
+that archive_to_r2.py hasn't uploaded and verified yet (see archive_gate.py). This is
+what makes a short local retention window safe: the full history lives in R2.
 """
 
 import argparse
 import sqlite3
+import sys
 from datetime import datetime, timedelta, timezone
 
 
@@ -43,6 +49,8 @@ def main():
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--vacuum", action="store_true",
                      help="Reclaim disk space after deleting (can take a while and briefly needs ~2x disk space)")
+    ap.add_argument("--require-archived", action="store_true",
+                     help="only delete data from days already archived to R2 (archive_to_r2.py)")
     args = ap.parse_args()
 
     conn = sqlite3.connect(args.db)
@@ -50,7 +58,15 @@ def main():
 
     cutoff_date = (datetime.now(timezone.utc).date() - timedelta(days=args.retention_days)).strftime("%Y%m%d")
     cutoff_ts = (datetime.now(timezone.utc) - timedelta(days=args.retention_days)).isoformat()
-    print(f"Retention: {args.retention_days} days -- cutoff_date={cutoff_date}, cutoff_ts={cutoff_ts}\n")
+    print(f"Retention: {args.retention_days} days -- cutoff_date={cutoff_date}, cutoff_ts={cutoff_ts}")
+
+    # Snapshot ids below this belong to days with a verified copy in R2.
+    snap_limit = sys.maxsize
+    if args.require_archived:
+        import archive_gate
+        snap_limit = archive_gate.raw_snapshot_id_limit(cur.connection)
+        print(f"--require-archived: only snapshots with id < {snap_limit} (archived days) are eligible")
+    print()
 
     # --- safety check: anything old but NOT yet aggregated? ---
     cur.execute(
@@ -71,8 +87,8 @@ def main():
     cur.execute(
         "SELECT tu.id FROM trip_updates tu "
         "JOIN aggregation_state ags ON ags.trip_id=tu.trip_id AND ags.start_date=tu.start_date "
-        "WHERE tu.start_date < ?",
-        (cutoff_date,),
+        "WHERE tu.start_date < ? AND tu.snapshot_id < ?",
+        (cutoff_date, snap_limit),
     )
     tu_ids = [r[0] for r in cur.fetchall()]
 
@@ -85,8 +101,8 @@ def main():
 
     cur.execute(
         "SELECT COUNT(*) FROM service_alerts sa JOIN snapshots s ON s.id = sa.snapshot_id "
-        "WHERE s.fetched_at_utc < ?",
-        (cutoff_ts,),
+        "WHERE s.fetched_at_utc < ? AND s.id < ?",
+        (cutoff_ts, snap_limit),
     )
     sa_count = cur.fetchone()[0]
 
@@ -112,8 +128,8 @@ def main():
 
     cur.execute(
         "DELETE FROM service_alerts WHERE snapshot_id IN "
-        "(SELECT id FROM snapshots WHERE fetched_at_utc < ?)",
-        (cutoff_ts,),
+        "(SELECT id FROM snapshots WHERE fetched_at_utc < ? AND id < ?)",
+        (cutoff_ts, snap_limit),
     )
     sa_deleted = cur.rowcount
     conn.commit()
@@ -123,10 +139,10 @@ def main():
     # upserted final-state, not one row per poll) -- first_seen_snapshot_id/
     # last_seen_snapshot_id are informational only and don't gate snapshot cleanup.
     cur.execute(
-        "DELETE FROM snapshots WHERE fetched_at_utc < ? "
+        "DELETE FROM snapshots WHERE fetched_at_utc < ? AND id < ? "
         "AND id NOT IN (SELECT DISTINCT snapshot_id FROM trip_updates) "
         "AND id NOT IN (SELECT DISTINCT snapshot_id FROM service_alerts)",
-        (cutoff_ts,),
+        (cutoff_ts, snap_limit),
     )
     snapshots_deleted = cur.rowcount
     conn.commit()
