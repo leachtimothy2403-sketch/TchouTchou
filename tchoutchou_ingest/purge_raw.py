@@ -29,17 +29,58 @@ Usage:
 --require-archived (2026-10-16): additionally refuse to delete anything from a UTC day
 that archive_to_r2.py hasn't uploaded and verified yet (see archive_gate.py). This is
 what makes a short local retention window safe: the full history lives in R2.
+
+Deletes are committed in small batches with a WAL checkpoint every few batches
+(2026-12-06). The original version deleted everything in ONE transaction: fine for a
+5-day window, but after a 5-week backlog (72M stop_time_updates rows) that single
+transaction pushed every changed page into the -wal file, which grew by several GB,
+filled the disk and rolled the whole purge back. Batching keeps the WAL at tens of MB
+no matter how much is deleted, and an interrupted run keeps everything it already did.
 """
 
 import argparse
 import sqlite3
 import sys
+import time
 from datetime import datetime, timedelta, timezone
+
+
+BATCH = 2000            # trip_updates (or snapshots) per committed batch
+CHECKPOINT_EVERY = 10   # batches between WAL checkpoints
 
 
 def chunks(lst, n):
     for i in range(0, len(lst), n):
         yield lst[i:i + n]
+
+
+def checkpoint(conn):
+    """Fold the WAL back into the db and truncate it, so it can't grow with the purge.
+    If the collector is mid-write the checkpoint may be partial -- that's fine, the next
+    one catches up; never fail the purge over it."""
+    try:
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    except sqlite3.OperationalError as exc:
+        print(f"  (checkpoint skipped: {exc})")
+
+
+def delete_in_batches(conn, ids, statements, label):
+    """Run each 'DELETE ... WHERE col IN ({ph})' statement per batch of ids, committing
+    after every batch. Returns total rows deleted per statement."""
+    totals = [0] * len(statements)
+    t0 = time.time()
+    n_batches = (len(ids) + BATCH - 1) // BATCH
+    for b, chunk in enumerate(chunks(ids, BATCH), 1):
+        ph = ",".join("?" for _ in chunk)
+        for i, sql in enumerate(statements):
+            cur = conn.execute(sql.format(ph=ph), chunk)
+            totals[i] += cur.rowcount
+        conn.commit()
+        if b % CHECKPOINT_EVERY == 0 or b == n_batches:
+            checkpoint(conn)
+        if b % 100 == 0 or b == n_batches:
+            print(f"  {label}: batch {b}/{n_batches} ({time.time() - t0:.0f}s)", flush=True)
+    return totals
 
 
 def main():
@@ -53,7 +94,8 @@ def main():
                      help="only delete data from days already archived to R2 (archive_to_r2.py)")
     args = ap.parse_args()
 
-    conn = sqlite3.connect(args.db)
+    # timeout: the collector writes every 2 minutes; wait for its lock instead of failing.
+    conn = sqlite3.connect(args.db, timeout=120)
     cur = conn.cursor()
 
     cutoff_date = (datetime.now(timezone.utc).date() - timedelta(days=args.retention_days)).strftime("%Y%m%d")
@@ -94,7 +136,7 @@ def main():
 
     stu_count = 0
     if tu_ids:
-        for chunk in chunks(tu_ids, 500):
+        for chunk in chunks(tu_ids, BATCH):
             placeholders = ",".join("?" for _ in chunk)
             cur.execute(f"SELECT COUNT(*) FROM stop_time_updates WHERE trip_update_id IN ({placeholders})", chunk)
             stu_count += cur.fetchone()[0]
@@ -116,36 +158,33 @@ def main():
         print("\nDry run -- nothing deleted.")
         return
 
-    stu_deleted = 0
-    tu_deleted = 0
-    for chunk in chunks(tu_ids, 500):
-        placeholders = ",".join("?" for _ in chunk)
-        cur.execute(f"DELETE FROM stop_time_updates WHERE trip_update_id IN ({placeholders})", chunk)
-        stu_deleted += cur.rowcount
-        cur.execute(f"DELETE FROM trip_updates WHERE id IN ({placeholders})", chunk)
-        tu_deleted += cur.rowcount
-    conn.commit()
-
-    cur.execute(
-        "DELETE FROM service_alerts WHERE snapshot_id IN "
-        "(SELECT id FROM snapshots WHERE fetched_at_utc < ? AND id < ?)",
-        (cutoff_ts, snap_limit),
+    # Each trip_update's stop_time_updates go in the same batch/transaction as the
+    # trip_update itself, so an interrupted run never leaves orphans.
+    stu_deleted, tu_deleted = delete_in_batches(
+        conn, tu_ids,
+        ["DELETE FROM stop_time_updates WHERE trip_update_id IN ({ph})",
+         "DELETE FROM trip_updates WHERE id IN ({ph})"],
+        "trip_updates",
     )
-    sa_deleted = cur.rowcount
-    conn.commit()
+
+    old_snaps = [r[0] for r in cur.execute(
+        "SELECT id FROM snapshots WHERE fetched_at_utc < ? AND id < ? ORDER BY id",
+        (cutoff_ts, snap_limit),
+    ).fetchall()]
+    (sa_deleted,) = delete_in_batches(
+        conn, old_snaps, ["DELETE FROM service_alerts WHERE snapshot_id IN ({ph})"], "service_alerts")
 
     # --- snapshots: only ones with zero remaining trip_updates/service_alerts referencing them.
     # platform_journeys/platform_calls no longer have a per-row snapshot_id (they're
     # upserted final-state, not one row per poll) -- first_seen_snapshot_id/
     # last_seen_snapshot_id are informational only and don't gate snapshot cleanup.
-    cur.execute(
-        "DELETE FROM snapshots WHERE fetched_at_utc < ? AND id < ? "
-        "AND id NOT IN (SELECT DISTINCT snapshot_id FROM trip_updates) "
-        "AND id NOT IN (SELECT DISTINCT snapshot_id FROM service_alerts)",
-        (cutoff_ts, snap_limit),
+    (snapshots_deleted,) = delete_in_batches(
+        conn, old_snaps,
+        ["DELETE FROM snapshots WHERE id IN ({ph}) "
+         "AND NOT EXISTS (SELECT 1 FROM trip_updates tu WHERE tu.snapshot_id = snapshots.id) "
+         "AND NOT EXISTS (SELECT 1 FROM service_alerts sa WHERE sa.snapshot_id = snapshots.id)"],
+        "snapshots",
     )
-    snapshots_deleted = cur.rowcount
-    conn.commit()
 
     print(f"\nDeleted: {tu_deleted} trip_updates, {stu_deleted} stop_time_updates, "
           f"{sa_deleted} service_alerts, {snapshots_deleted} snapshots.")
